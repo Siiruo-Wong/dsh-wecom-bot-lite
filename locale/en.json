@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WeCom bot",
+    "description": "Drive a dsh agent from WeCom private chats or group @mentions, then push the answer back."
+  }
+}

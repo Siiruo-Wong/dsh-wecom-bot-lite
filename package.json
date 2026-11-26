@@ -1,74 +1,41 @@
 {
-  "name": "dsh-wecom-bot",
-  "version": "0.1.0",
-  "description": "企业微信(WeCom)智能机器人插件 for DeepSeek Harness (dsh): 进程内接收企微回调、驱动 dsh agent、把结果推回企微",
+  "name": "dsh-wecom-bot-lite",
+  "version": "0.2.1",
+  "description": "企业微信智能机器人插件(长连接模式) for DeepSeek Harness — 轻量重写版",
   "type": "module",
-  "main": "./lib/index.js",
-  "types": "./lib/index.d.ts",
+  "main": "./src/index.js",
   "exports": {
-    ".": {
-      "types": "./lib/index.d.ts",
-      "default": "./lib/index.js"
-    },
-    "./package.json": "./package.json",
-    "./client": {
-      "default": "./lib/client.js"
-    }
+    ".": "./src/index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
   },
   "files": [
-    "lib/**/*",
-    "README.md",
-    "LICENSE",
-    "SECURITY.md",
-    "CHANGELOG.md",
-    "lib/client.js",
-    "src/client"
+    "src",
+    "lib",
+    "locale",
+    "cordis.patch.yml"
   ],
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "lint": "oxlint src test",
-    "prepack": "npm run build",
-    "build:client": "node scripts/build-client.mjs"
+    "test": "node --test"
   },
   "keywords": [
-    "deepseek-harness",
     "dsh",
-    "plugin",
+    "deepseek-harness",
+    "cordis",
     "wecom",
-    "企业微信",
-    "bot",
-    "agent",
-    "cordis"
+    "bot"
   ],
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Siiruo-Wong/dsh-wecom-bot.git"
+  "dependencies": {
+    "@wecom/aibot-node-sdk": "^1.0.7"
   },
-  "bugs": {
-    "url": "https://github.com/Siiruo-Wong/dsh-wecom-bot/issues"
-  },
-  "homepage": "https://github.com/Siiruo-Wong/dsh-wecom-bot#readme",
-  "packageManager": "pnpm@11.7.0",
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
     "@deepseek-ai/schemastery": "^3.18.1"
-  },
-  "devDependencies": {
-    "@deepseek-ai/schemastery": "^3.18.1",
-    "@types/node": "^22.10.0",
-    "@types/react": "^19.2.18",
-    "esbuild": "^0.28.2",
-    "oxlint": "^0.15.0",
-    "react": "^19.2.8",
-    "typescript": "^5.7.0",
-    "vitest": "^3.0.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -78,17 +45,11 @@
       "optional": true
     }
   },
-  "dependencies": {
-    "@wecom/aibot-node-sdk": "^1.0.7"
-  },
   "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
-      "inject": [
-        "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-runtime",
-        "@deepseek-ai/dsh-client-ui-settings"
-      ],
       "platform": "web"
     }
   }

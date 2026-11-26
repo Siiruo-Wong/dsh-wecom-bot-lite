@@ -1,0 +1,8 @@
+# Bundle layer for the WeCom bot. It inserts only the entry: every value the
+# settings card edits lives in the profile patch as a config override, so the
+# Host's config editor can write the same row without a home-patch precedence
+# conflict. Keeping the insert here (rather than in a user patch) also means a
+# profile-patch reset never removes the plugin from the tree.
+- insert:
+    - id: wecom-bot-lite
+      name: dsh-wecom-bot-lite

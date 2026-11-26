@@ -1,192 +1,177 @@
-# dsh-wecom-bot
+# dsh-wecom-bot-lite
 
-> 企业微信智能机器人插件 · 为 [DeepSeek Harness (dsh)](https://github.com/deepseek-ai/deepseek-harness) 提供企微接入
+企业微信智能机器人插件（长连接模式），跑在 DeepSeek Harness 里：企微里私聊机器人或群里 @ 它，
+驱动一条 dsh agent 会话（能调工具、读写文件、跑命令），跑完把答复回推企微。
 
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/Siiruo-Wong/dsh-wecom-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/Siiruo-Wong/dsh-wecom-bot/actions/workflows/ci.yml)
+- 纯 ESM，**没有构建步骤**，改了源码重启 DSH 就生效
+- 配置语义有单测钉着：`node --test`（覆盖"保存后哪些换 agent、哪些换会话、哪些就地生效"）
+- 协议层用官方 `@wecom/aibot-node-sdk`（认证/心跳/指数退避重连都交给它）
+- 会话按「私聊用户 / 群」隔离，默认续当前会话；回复带 `📎 会话 #N`，重启后 `resume` 续上
+- 单轮超时只中止当轮，不销毁会话、不丢上下文
+- 长任务超过 7 分钟自动发「仍在处理」，避免企微回复窗口过期
+- **侧边栏 Plugins → 企业微信机器人** 有原生配置页，保存即生效
+- 插件自身故障不会拖垮应用启动（见文末「启动韧性」）
 
-在企业微信里私聊机器人、或在群里 @ 它，就能驱动 **dsh agent**（思考 + 工具调用 + 文件/命令操作），
-完成后把结果推回企业微信。
+## 会话号
 
-支持两种接收通道，可切换或同时启用：
-- **长连接模式（默认）**：智能机器人 WebSocket 长连接（`wss://openws.work.weixin.qq.com`），无需公网地址，本机直连即可，回复走同一条连接（支持「思考中」流式占位）；
-- **回调模式**：自建应用 HTTPS 回调（验签解密 + URL 验证），适合已有公网域名的场景。
+- 每个私聊/群默认续当前会话；每条最终回复以 `📎 会话 #N` 开头
+- 发 `/new`（或 `#new`）新建一个会话并分配递增号；`/new 你好` 可以直接带正文开始
+- 发 `#N` 切换到该会话；只允许切到**当前企微会话拥有的号**，跨会话会被拒绝
+- 会话号、归属和当前指向持久化在 `$DSH_HOME/wecom-lite/state-<botId hash>.json`，重启不归零
+- GUI 里的会话标题会显示为「企微 #N」
 
-## 特性
+## 图形界面配置（推荐）
 
-- **进程内插件**：复用 dsh 的 agent 核心与 JSONL 会话持久化，不额外开子进程，随 profile 一起加载/卸载；
-- **界面配置**：安装后可在 dsh「设置 → 插件 → 插件配置」里可视化配置 botId/botSecret、从 dsh 已配置的模型中选择 provider/model、设置 AI 会话工作路径，保存即热生效（无需改 YAML）；
-- **双通道**：`mode` 可选 `longconn`（长连接，默认）/ `callback`（回调）/ `both`，同一 agent 会话双通道互通；
-- **多轮对话**：同一会话复用同一 agent（sessionId），上下文自然延续；
-- **流式占位**（长连接）：任务开始时先回「思考中」占位，最终答案再刷新，用户不再干等；
-- **先回 200 再异步**（回调）：满足企微回调 5 秒超时约束，长任务完成后主动推送；
-- **安全默认**：签名常数时间比较、AES 严格校验、请求体/文本/队列长度上限、凭据不入日志、默认只绑定本机；
-- **健壮**：每会话 FIFO 队列、单轮超时保护、agent 失效自愈重建、长连接心跳保活 + 指数退避重连、优雅停服。
+1. 打开 DSH 桌面端，点侧边栏 **Plugins**。
+2. 在 **Installed plugins** 里点 **企业微信机器人**，进入 bundle 详情页。
+3. 配置表单在描述下方；填 `Bot ID` / `Bot Secret`，按需填模型和工作目录，点 **保存**。
 
-## 架构
+> 这是第三方 bundle 的规范配置位（`plugins.bundle.config`，按 package 名 keyed），
+> 和官方内置插件的 `plugins.item`（Built-in plugin settings）分开；不会混进官方分组。
 
+保存后（各字段生效方式不同，别混着记）：
+
+| 字段 | 保存后发生什么 |
+|---|---|
+| `botId` / `botSecret` / `wsUrl` / 心跳 / 重连 / 超时 | 立即重建长连接，不用重启 |
+| `provider` / `model` / `maxTokens` | 释放当前 agent 句柄；下一条消息 `resume` 时带上新值，**上下文保留**，不用开新会话 |
+| `workspace` / `sessionIdPrefix` | 会话头里固化，只能换新会话：清空当前会话号指向，下一条消息分配新的 `#N`（旧会话仍可用 `#N` 切回） |
+| `taskPrefix` / `inputLimitChars` / `maxQueueDepth` / `promptTimeoutMs` / `thinkingHint` / `replyLimitBytes` | 就地生效，下一条消息立刻按新值执行 |
+
+> 正在跑的那一轮不会被配置保存打断：需要换 agent / 换会话的变更会等本轮收尾后执行。
+
+- 所有字段都会回显；Secret 明文显示实际值，清空并保存表示移除
+
+**模型下拉**：Provider / Model 是下拉框，数据来自 `session.modelCatalog`
+（与聊天里的模型选择器同源），选项与聊天模型选择器完全一致；
+留空表示跟随部署默认，第一项会显示默认的 `Provider / Model` 名称。
+模型目录变化（登录、改 key、改模型配置）会自动刷新。
+
+配置写入当前 profile 的 `cordis.patch.yml` 里 `wecom-bot-lite` 的 `config` 覆盖行，
+由 DSH 的设置服务统一管理，和官方插件配置页走同一条链路。
+
+## 安装与 profile
+
+插件是一个 **bundle**：`cordis.patch.yml` 只负责插入 `wecom-bot-lite` 条目，
+配置值全部由 profile patch 的 `config` 覆盖提供。因此：
+
+- 即使 profile patch 被重置，条目仍在（不会整块消失），只是回到未配置状态
+- `~/.dsh/cordis.patch.yml`（home 级）不再需要插入项，也不会再和 `dsh web` 抢长连接
+
+把包加入某个 profile：
+
+```sh
+dsh plugin --profile desktop add /Users/yakin/Documents/effect_all_project/tools/dsh-wecom-bot-lite
 ```
-长连接模式(默认):  企业微信 --wss 长连接--> [SDK WSClient 认证/心跳/重连] --aibot_msg_callback--> 适配器 --enqueue--> [AgentBridge 队列/多轮]
-                              <--aibot_respond_msg 流式回复--    [思考占位 + 最终答案] <--session/event 取最终答复--
 
-回调模式:          企业微信 --HTTPS 回调--> [CallbackServer 验签解密] --handleMessage--> 同上 AgentBridge
-                              <--应用消息 API 主动推送--  [touser/chatid 回复]
+并在该 profile 的 `package.json` 的 `dsh.profile.bundles` 里加入：
+
+```json
+"dsh-wecom-bot-lite"
 ```
 
-## 安装
+> 本机开发时，`node_modules/@deepseek-ai/{cordis,schemastery}` 指向桌面端 0.2.x 自带的
+> 同版本包（`/Applications/DeepSeek Harness.app/.../app.asar/dsh/node_modules/...`），
+> 避免插件解析到旧的本地源码依赖。换机器或换安装位置时，把这两个软链重新指到
+> 对应版本的 DSH 安装目录即可。
 
-### 前置条件
-
-- dsh（DeepSeek Harness）Node.js ≥ 22.19；
-- 长连接模式：一个企业微信**智能机器人**（后台拿到 botId / botSecret），无需公网；
-- 回调模式：一个企业微信自建应用（CorpID / AgentId / Secret）+ 公网可达 HTTPS 地址（云服务器，或本机 + 内网穿透）。
-
-### 安装到 dsh profile
-
-在 dsh 安装目录执行（`web` 换成你的 profile 名）：
-
-```bash
-dsh plugin --profile web add dsh-wecom-bot
-```
-
-或从源码/本地目录：
-
-```bash
-dsh plugin --profile web add /path/to/dsh-wecom-bot
-```
-
-然后在 profile 的 `cordis.patch.yml` 里启用并配置：
+配置文件方式（等价于 GUI 写入的内容）：
 
 ```yaml
-- id: wecom-bot
-  name: dsh-wecom-bot
+# ~/.dsh/profiles/desktop/cordis.patch.yml
+- id: wecom-bot-lite
+  name: dsh-wecom-bot-lite
   config:
-    mode: longconn                # longconn(默认) / callback / both
-    botId: !!js process.env.WECOM_BOT_BOT_ID
-    botSecret: !!js process.env.WECOM_BOT_BOT_SECRET
-    workspace: !!js process.env.WECOM_BOT_WORKSPACE ?? process.cwd()
-    taskPrefix: 你是在企业微信里为用户提供帮助的智能助手，请用中文简洁作答。
+    botId: <企微后台 → 智能机器人>
+    botSecret: <同上>
+    provider: deepseek-official   # 可省略，省略则用部署默认
+    model: deepseek-flash         # 可省略
+    workspace: /path/to/workdir   # agent 的工作目录
 ```
 
-回调模式把 `mode` 换成 `callback`，并配置 `corpId` / `appSecret` / `agentId` / `token` / `aesKey`（见下方配置表）。
+### 可编辑字段（GUI / volatile）
 
-> 也可以只配置 `.env` 环境变量（`WECOM_BOT_*`，见 [.env.example](.env.example)），插件会自动读取。
->
-> 说明：`@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery` 由 dsh 宿主在运行时提供（cordis 的依赖
-> 尚未完整发布到 npm），因此声明为**可选 peer 依赖**——`npm install` / `dsh plugin add` 都不会尝试
-> 从 npm 拉取它们；若插件报找不到模块，说明宿主版本缺少这两个包。
-
-## 界面配置（推荐）
-
-插件安装并启用后，打开 dsh 的 **设置 → 插件 → 插件配置**，找到 **企业微信机器人** 卡片即可可视化配置：
-
-| 字段 | 说明 |
+| 键 | 说明 |
 |---|---|
-| `botId` / `botSecret` | 智能机器人凭据（长连接模式必填），保存后立即重连 |
-| `provider` / `model` | 从 dsh 已配置的模型列表中选择，作用于该机器人会话 |
-| `workspace` | AI 会话工作目录（bash/文件系统工具活动根），相对路径按 dsh 工作区解析 |
-| `maxTokens` | 单次请求输出 token 上限（0 = 跟随宿主默认） |
-| `taskPrefix` | 拼在每条消息前的人设/安全约束 |
+| `botId` / `botSecret` | 企微长连接凭据；Secret 明文回显 |
+| `provider` / `model` | 留空跟随部署默认；保存后下一轮消息生效（重建 agent，上下文保留） |
+| `workspace` | agent 工作目录；留空用进程工作目录；cwd 按会话固化，改动会换新会话 |
+| `maxTokens` | 单次输出上限；`0` 不限制 |
+| `taskPrefix` | 拼在每条用户消息前的人设/约束 |
 
-- 改动**保存即生效**（`applies: live`）：模型/工作目录/任务前缀等下一次会话即用新值；botId/botSecret 变更会立即重建长连接。
-- 未改写的字段继承 `cordis.patch.yml` 里的装配配置（UI 层覆盖装配层，装配层覆盖默认值）。
-- 界面配置仅覆盖 UI 暴露的字段；`mode`、心跳、超时等高级项仍走 `cordis.patch.yml` 或环境变量。
-## 配置
+### 装配字段（配置文件；不在卡片里展示）
 
-| 配置键 | 环境变量 | 默认值 | 说明 |
-|---|---|---|---|
-| `mode` | `WECOM_BOT_MODE` | `longconn` | 接收通道：`longconn` / `callback` / `both` |
-| `botId` | `WECOM_BOT_BOT_ID` | — | 智能机器人 ID（企业微信后台获取，longconn 必填） |
-| `botSecret` | `WECOM_BOT_BOT_SECRET` | — | 智能机器人 Secret（企业微信后台获取，longconn 必填） |
-| `scene` | `WECOM_BOT_SCENE` | — | 长连接认证场景值（可选） |
-| `wsUrl` | `WECOM_BOT_WS_URL` | `wss://openws.work.weixin.qq.com` | 长连接地址（私有化部署需改） |
-| `heartbeatIntervalMs` | `WECOM_BOT_HEARTBEAT_INTERVAL_MS` | `30000` | 长连接心跳间隔 |
-| `reconnectBaseDelayMs` | `WECOM_BOT_RECONNECT_BASE_DELAY_MS` | `1000` | 重连基础延迟（指数退避 1s→30s） |
-| `maxReconnectAttempts` | `WECOM_BOT_MAX_RECONNECT_ATTEMPTS` | `10` | 断连最大重连次数，`-1` 无限 |
-| `maxAuthFailureAttempts` | `WECOM_BOT_MAX_AUTH_FAILURE_ATTEMPTS` | `5` | 认证失败最大重试，`-1` 无限 |
-| `requestTimeoutMs` | `WECOM_BOT_REQUEST_TIMEOUT_MS` | `10000` | 长连接请求超时 |
-| `thinkingHint` | `WECOM_BOT_THINKING_HINT` | `🤔 正在思考,请稍候…` | 思考占位文案（空串禁用） |
-| `host` | `WECOM_BOT_HOST` | `127.0.0.1` | 回调监听地址；公网暴露必须走 HTTPS 反代/隧道（callback） |
-| `port` | `WECOM_BOT_PORT` | `8787` | 回调监听端口 |
-| `path` | `WECOM_BOT_PATH` | `/wecom/callback` | 回调路径 |
-| `corpId` | `WECOM_BOT_CORP_ID` | — | 企业微信 CorpID（必填） |
-| `appSecret` | `WECOM_BOT_APP_SECRET` | — | 自建应用 Secret（必填） |
-| `agentId` | `WECOM_BOT_AGENT_ID` | — | 自建应用 AgentId（必填） |
-| `token` | `WECOM_BOT_TOKEN` | — | 接收消息回调 Token（必填） |
-| `aesKey` | `WECOM_BOT_AES_KEY` | — | 接收消息回调 EncodingAESKey，43 位（必填） |
-| `provider` | `WECOM_BOT_PROVIDER` | 宿主默认 | dsh agent 的 provider |
-| `model` | `WECOM_BOT_MODEL` | 宿主默认 | dsh agent 的 model |
-| `maxTokens` | `WECOM_BOT_MAX_TOKENS` | 宿主默认 | 单次请求输出 token 上限 |
-| `workspace` | `WECOM_BOT_WORKSPACE` | `process.cwd()` | agent 工作目录（bash/文件系统工具活动根） |
-| `taskPrefix` | `WECOM_BOT_TASK_PREFIX` | 空 | 拼在每条消息前的人设/安全约束 |
-| `replyLimitBytes` | `WECOM_BOT_REPLY_LIMIT_BYTES` | `16000` | 长连接单条回复最大字节(流式单帧上限 20480 内);超长截断并附「已截断」标记。回调模式固定按企微文本 2000B 截断 |
-| `inputLimitChars` | `WECOM_BOT_INPUT_LIMIT_CHARS` | `4000` | 单条入站消息最大字符数 |
-| `bodyLimitBytes` | `WECOM_BOT_BODY_LIMIT_BYTES` | `1048576` | 回调请求体最大字节 |
-| `maxQueueDepth` | `WECOM_BOT_MAX_QUEUE_DEPTH` | `5` | 每会话排队上限，超出提示繁忙 |
-| `promptTimeoutMs` | `WECOM_BOT_PROMPT_TIMEOUT_MS` | `600000` | 单轮 agent 任务超时；超时**只中止当轮**（`agent.cancel`），不销毁会话、不删日志，上下文保留 |
-| `timeoutSettleMs` | `WECOM_BOT_TIMEOUT_SETTLE_MS` | `60000` | 超时中止后等待 agent 收敛的兜底窗口；仍未回 idle 就结束本轮等待（会话与句柄依旧保留） |
-| `sessionIdPrefix` | `WECOM_BOT_SESSION_ID_PREFIX` | `wecom` | 会话 ID 前缀，避免与 Web UI 会话冲突 |
-| `checkOnStart` | `WECOM_BOT_CHECK_ON_START` | `false` | 启动时做一次企微连通性自检 |
-| `ignoreNonText` | `WECOM_BOT_IGNORE_NON_TEXT` | `true` | 非文本消息是否静默忽略 |
-| `apiTimeoutMs` | `WECOM_BOT_API_TIMEOUT_MS` | `15000` | 企微 API 请求超时 |
+| 键 | 默认值 | 说明 |
+|---|---|---|
+| `wsUrl` | `wss://openws.work.weixin.qq.com` | 私有化部署才改 |
+| `scene` | — | 长连接认证场景值（可选） |
+| `heartbeatIntervalMs` | `30000` | 心跳间隔 |
+| `reconnectBaseDelayMs` | `1000` | 重连基础延迟（指数退避） |
+| `maxReconnectAttempts` | `999999` | 断线最大重连次数 |
+| `maxAuthFailureAttempts` | `5` | 认证失败重试上限 |
+| `requestTimeoutMs` | `10000` | 请求超时 |
+| `thinkingHint` | `🤔 正在思考,请稍候…` | 占位文案，空串关闭 |
+| `inputLimitChars` | `4000` | 单条入站文本上限 |
+| `replyLimitBytes` | `16000` | 单条回复字节上限（≤20480） |
+| `maxQueueDepth` | `3` | 每会话排队深度 |
+| `promptTimeoutMs` | `1800000` | 单轮超时（30 分钟） |
+| `sessionIdPrefix` | `wecom-lite` | 会话 id 前缀，避免与 GUI 会话撞 |
+| `ignoreNonText` | `true` | 语音/文件/视频静默忽略（图片和图文混排不走这个开关，见下节） |
 
-## 企业微信后台配置（一次性）
+## 启动韧性
 
-### 长连接模式（默认，推荐）
+DSH 0.2.x 的 web boot 会把**任何**未激活的浏览器条目视为致命错误（`web boot: 1 entry did not activate`）。
+本插件因此遵守两条规则：
 
-1. 企业微信管理后台 → **智能机器人** → 创建/进入你的机器人；
-2. 记录 **机器人 ID（botId）** 与 **机器人 Secret（botSecret）**，填入插件配置或 `WECOM_BOT_BOT_ID` / `WECOM_BOT_BOT_SECRET` 环境变量；
-3. 无需配置回调 URL、无需公网域名、无需内网穿透——插件启动后自动建立 WebSocket 长连接。
+1. **浏览器半边不声明必需服务**：模块级 `inject = []`，用 `ctx.inject([...])` 开可选子 fiber。
+   服务没来、插件被禁用、配置页注册失败，都只会让子 fiber 等待或记录警告，条目本身始终 ACTIVE。
+2. **apply 内全量兜底**：任何异常在浏览器端被吞吐并 `console.warn`，不会冒泡成 boot 失败。
 
-### 回调模式
+Host 侧同样不阻塞启动：不再用 `static inject = ['agents']`，而是在可选子 fiber 里等 `agents`；
+没有凭据时只打日志、不建连接；长连接启动失败也只记录错误。Host 条目本身不属于启动必需集合。
 
-1. 管理后台 → 应用管理 → 自建 → 创建应用，记录 CorpID / AgentId / Secret；
-2. 应用 → 接收消息 → 设置 API 接收：
-   - URL：`https://你的域名/wecom/callback`；
-   - Token：自定义随机串；EncodingAESKey：点「随机生成」；
-   - 保存时触发 URL 验证（GET），插件已实现解密回显；
-3. （可选）把应用拉进群聊，成员即可 @ 机器人。
+## 排错
 
-## 开发
+日志：`$DSH_HOME/logs/wecom-bot-lite.log`
 
-```bash
-pnpm install
-pnpm typecheck    # 类型检查
-pnpm test         # 单元测试(vitest)
-pnpm lint         # oxlint
-pnpm build        # tsc 构建到 lib/
+| 现象 | 排查 |
+|---|---|
+| 没有日志文件 | 插件没被加载：确认 profile 依赖和 `dsh.profile.bundles` 都包含 `dsh-wecom-bot-lite`，重启过 DSH |
+| 配置页不出现 | profile patch 里没有 `wecom-bot-lite` 的 `config` 行；或 home patch 还残留同名 insert |
+| `WS_AUTH_FAILURE_EXHAUSTED` | botId/botSecret 不对或已重置 |
+| 连接反复断开 | 同一个 botId 是否还有另一条长连接（比如 `dsh web` 也挂了机器人） |
+| 收到消息但没回复 | 看日志里是否有 `会话 ... 派发失败`，多半是 provider/model 写错 |
+| 改了模型/目录没生效 | 先确认桌面端重启过（新插件代码要重启才加载）；再看日志 `已启动(... model=...)` 是否是新值 |
+| 启动报 `entry did not activate` | 用 `dsh-wecom-bot-lite` 0.2.0+；旧版浏览器半边引用已移除的 `settingsScope` |
+
+### 图片消息
+
+企微发来的图片（含图文混排）会走完整链路：长连接收到 `message.image` → 用 SDK 的
+`downloadFile(url, aeskey)` 下载并 AES 解密 → 魔数识别 png/jpeg/webp/gif → 存进
+`ctx.attachments` → 作为 `{ type: 'image', attachment }` 块和文字一起送进会话。
+
+前提是**当前模型声明了图片输入**：pi-ai provider 的 model 条目里加
+
+```yaml
+models:
+  - id: deepseek-v4.1-flash
+    name: DeepSeek V4.1 Flash
+    input: ["text", "image"]
 ```
 
-CI（GitHub Actions）会在 push/PR 时自动执行 typecheck + test + lint + build。
+没声明时插件会先查 `llm.resolveModelInfo()`，直接回一句"当前模型只吃文字"，不再没反应。
+语音/文件/视频仍按 `ignoreNonText` 处理。
 
-### 排障
+## 0.2.1 变更（配置生效修复）
 
-- `npm install` 报 `Cannot find module @rollup/rollup-darwin-arm64`：npm 的 optional 依赖已知 bug（[npm/cli#4828](https://github.com/npm/cli/issues/4828)），
-  仓库以 pnpm 为准，请用 `pnpm install`（node ≥ 22.13）；
-- `npm warn EBADENGINE`：本插件运行在 dsh 宿主内，engines 与宿主一致要求 node `>=22.19.0`，
-  本地开发用稍旧版本只会报警告，不影响 typecheck/test/build；
-- `ERR_PNPM_IGNORED_BUILDS: esbuild`：pnpm 10+ 默认禁止依赖执行 build 脚本；已在 `pnpm-workspace.yaml` 的 `allowBuilds` 白名单放行，重新 `pnpm install` 即可。
+| 字段 | 修复前 | 修复后 |
+|---|---|---|
+| `provider` / `model` / `maxTokens` | 只有新会话生效；活着的 agent 一直用旧模型 | 保存即释放 agent 句柄，下一条消息 `resume` 带新值（上下文保留） |
+| `workspace` / `sessionIdPrefix` / `botId` | 只有新会话生效；resume 沿用旧 cwd / 旧 id | 轮换会话号，下一条消息用新会话（旧会话仍可 `#N` 切回） |
+| `thinkingHint` / `replyLimitBytes` / `ignoreNonText` | 缓存在长连接里，要等重连/重启 | 长连接实时读配置，保存即生效 |
+| 正在跑的一轮 | —— | 不打断，变更排到本轮收尾后执行 |
 
-## 安全
+另外：
 
-- 回调签名使用 `crypto.timingSafeEqual` 常数时间比较；
-- AES 密钥长度、PKCS7 填充、消息长度均严格校验，越界即失败；
-- 请求体、消息文本、队列深度均有默认上限，防止资源耗尽；
-- 企微凭据与 access_token 绝不打入日志；错误信息不含密钥；
-- 插件只把消息文本作为 prompt 交给 agent —— 消息内容**不会**影响工作目录/沙箱配置；
-- 请把 `workspace` 指向受控目录，避免在 `danger-full-access` 沙箱下使用（除非完全清楚后果）。
-
-完整约定见 [SECURITY.md](SECURITY.md)。
-
-## 发布
-
-```bash
-pnpm test && pnpm lint && pnpm build
-pnpm publish --access public   # 发布到 npm
-```
-
-发布前请确认 `package.json` 里 `repository` / `bugs` / `homepage` 指向你的仓库。
-
-## 许可
-
-[MIT](LICENSE)
+- 删除 `profiles/web` 里残留的 `dsh-wecom-bot` 插入（和 desktop 抢同一个 botId，且把 provider/model 写死在 patch 里）
+- 新增 `test/`：`node --test` 共 31 个用例，钉住"哪些换 agent、哪些换会话、哪些就地生效"
