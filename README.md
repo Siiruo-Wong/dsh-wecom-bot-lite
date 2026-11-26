@@ -61,7 +61,7 @@
 把包加入某个 profile：
 
 ```sh
-dsh plugin --profile desktop add /Users/yakin/Documents/effect_all_project/tools/dsh-wecom-bot-lite
+dsh plugin --profile desktop add /Users/yakin/Documents/dsh_default_workspace/dsh-wecom-bot-lite
 ```
 
 并在该 profile 的 `package.json` 的 `dsh.profile.bundles` 里加入：
